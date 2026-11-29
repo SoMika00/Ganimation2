@@ -332,6 +332,39 @@ class GenerationService:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt
 
+    # =========================================================================
+    # Export
+    # =========================================================================
+
+    def export_task(self, task_id: str) -> Dict[str, Any]:
+        """
+        Build a full, flattened export record for a single generation task.
+
+        Raises ValueError if the task does not exist. The returned dict always
+        contains task_id, type, status, params, created_at, completed_at,
+        duration_seconds, result, and error keys.
+        """
+        task = self.tasks.get(task_id)
+        if task is None:
+            raise ValueError(f"Task not found: {task_id}")
+
+        created_at = task.get('created_at')
+        completed_at = task.get('completed_at')
+
+        export = {
+            'task_id': task.get('task_id'),
+            'type': task.get('type'),
+            'status': task.get('status'),
+            'params': task.get('params'),
+            'result': task.get('result'),
+            'error': task.get('error'),
+            'created_at': _serialize_datetime(created_at),
+            'completed_at': _serialize_datetime(completed_at),
+            'duration_seconds': self._duration_seconds(task),
+        }
+
+        return export
+
     def get_metrics_summary(self) -> Dict[str, Any]:
         """
         Compute generation task duration and throughput metrics.
@@ -361,134 +394,69 @@ class GenerationService:
         durations: Dict[str, List[float]] = {
             'image': [],
             'video': [],
-            'overall': [],
         }
+        overall_durations: List[float] = []
 
         now = datetime.now(timezone.utc)
-        throughput_last_hour = 0
-        throughput_last_24h = 0
+        last_hour = 0
+        last_24h = 0
 
         for task in self.tasks.values():
             if not isinstance(task, dict):
                 continue
 
-            status = task.get('status')
             task_type = task.get('type')
+            status = task.get('status')
 
-            # Count terminal statuses per type and overall
+            if task_type not in by_type:
+                task_type = 'image'
+
             if status == 'completed':
-                if task_type in by_type:
-                    by_type[task_type]['completed_count'] += 1
+                by_type[task_type]['completed_count'] += 1
                 overall['completed_count'] += 1
             elif status == 'failed':
-                if task_type in by_type:
-                    by_type[task_type]['failed_count'] += 1
+                by_type[task_type]['failed_count'] += 1
                 overall['failed_count'] += 1
             elif status == 'cancelled':
-                if task_type in by_type:
-                    by_type[task_type]['cancelled_count'] += 1
+                by_type[task_type]['cancelled_count'] += 1
                 overall['cancelled_count'] += 1
 
-            # Duration stats only for tasks with both timestamps parseable
             duration = self._duration_seconds(task)
             if duration is not None:
-                if task_type in durations:
-                    durations[task_type].append(duration)
-                durations['overall'].append(duration)
+                durations[task_type].append(duration)
+                overall_durations.append(duration)
 
-            # Throughput: count tasks completed within the window
-            completed_at = self._parse_datetime(task.get('completed_at'))
-            if completed_at is not None:
-                age = (now - completed_at).total_seconds()
+            created_at = self._parse_datetime(task.get('created_at'))
+            if created_at is not None:
+                age = (now - created_at).total_seconds()
                 if 0 <= age <= 3600:
-                    throughput_last_hour += 1
+                    last_hour += 1
                 if 0 <= age <= 86400:
-                    throughput_last_24h += 1
+                    last_24h += 1
 
-        # Compute duration stats for each bucket
-        for key, bucket in durations.items():
-            if not bucket:
-                continue
-            avg = sum(bucket) / len(bucket)
-            p50 = self._percentile(bucket, 50)
-            mx = max(bucket)
-            if key == 'overall':
-                overall['avg_duration_seconds'] = round(avg, 2)
-                overall['p50_duration_seconds'] = round(p50, 2)
-                overall['max_duration_seconds'] = round(mx, 2)
-            elif key in by_type:
-                by_type[key]['avg_duration_seconds'] = round(avg, 2)
-                by_type[key]['p50_duration_seconds'] = round(p50, 2)
-                by_type[key]['max_duration_seconds'] = round(mx, 2)
+        def _finalize(stats: Dict[str, Any], durs: List[float]) -> None:
+            if durs:
+                durs_sorted = sorted(durs)
+                stats['avg_duration_seconds'] = round(sum(durs) / len(durs), 3)
+                mid = len(durs_sorted) // 2
+                if len(durs_sorted) % 2 == 0:
+                    stats['p50_duration_seconds'] = round(
+                        (durs_sorted[mid - 1] + durs_sorted[mid]) / 2, 3
+                    )
+                else:
+                    stats['p50_duration_seconds'] = round(durs_sorted[mid], 3)
+                stats['max_duration_seconds'] = round(max(durs), 3)
+
+        _finalize(by_type['image'], durations['image'])
+        _finalize(by_type['video'], durations['video'])
+        _finalize(overall, overall_durations)
 
         return {
-            'overall': overall,
             'by_type': by_type,
-            'throughput_last_hour': throughput_last_hour,
-            'throughput_last_24h': throughput_last_24h,
+            'overall': overall,
+            'throughput': {
+                'last_hour': last_hour,
+                'last_24h': last_24h,
+            },
             'generated_at': now.isoformat(),
         }
-
-    @staticmethod
-    def _percentile(values: List[float], pct: float) -> float:
-        """Compute a percentile from a list of numeric values."""
-        if not values:
-            return 0.0
-        sorted_values = sorted(values)
-        k = (len(sorted_values) - 1) * (pct / 100.0)
-        f = int(k)
-        c = min(f + 1, len(sorted_values) - 1)
-        if f == c:
-            return sorted_values[f]
-        return sorted_values[f] + (sorted_values[c] - sorted_values[f]) * (k - f)
-
-    # =========================================================================
-    # Task Listing / Export
-    # =========================================================================
-
-    async def list_tasks(
-        self,
-        status: Optional[str] = None,
-        task_type: Optional[str] = None,
-        limit: int = 20,
-        offset: int = 0,
-        search: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """List generation tasks with optional filtering and pagination."""
-        tasks = self._filter_tasks(status=status, task_type=task_type, search=search)
-
-        total = len(tasks)
-        page = tasks[offset:offset + limit]
-
-        items = []
-        for task in page:
-            items.append(self._serialize_task(task))
-
-        return {
-            'items': items,
-            'total': total,
-            'limit': limit,
-            'offset': offset,
-        }
-
-    def _serialize_task(self, task: Dict[str, Any]) -> Dict[str, Any]:
-        """Serialize a task dict for API output (datetimes -> ISO strings)."""
-        item = dict(task)
-        for field in _DATETIME_FIELDS:
-            if field in item:
-                item[field] = _serialize_datetime(item[field])
-        return item
-
-    def export_tasks(
-        self,
-        status: Optional[str] = None,
-        task_type: Optional[str] = None,
-        search: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """
-        Return all tasks matching the given filters (no pagination), capped at
-        MAX_PERSISTED_TASKS, with datetimes serialized to ISO strings.
-        """
-        tasks = self._filter_tasks(status=status, task_type=task_type, search=search)
-        tasks = tasks[:MAX_PERSISTED_TASKS]
-        return [self._serialize_task(t) for t in tasks]
