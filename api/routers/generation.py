@@ -14,6 +14,7 @@ from loguru import logger
 
 from api.config import settings
 from api.services.generation_service import GenerationService
+from api.services.queue_health import derive_queue_health
 
 
 router = APIRouter()
@@ -115,6 +116,13 @@ class TaskListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class BulkRetryResponse(BaseModel):
+    """Response for bulk retry of failed tasks"""
+    retried: List[str]
+    skipped: List[str]
+    errors: List[dict]
 
 
 # =============================================================================
@@ -275,6 +283,42 @@ async def retry_task(task_id: str):
         raise HTTPException(status_code=409, detail=str(e))
 
 
+@router.post("/tasks/retry-failed", response_model=BulkRetryResponse)
+async def retry_failed_tasks(
+    type: Optional[str] = Query(None, regex="^(image|video)$"),
+    limit: int = Query(20, ge=1, le=100),
+):
+    """
+    Retry all failed generation tasks at once (most recent first).
+
+    Optionally filter by task type and cap the number of tasks retried.
+    Returns lists of retried task ids, skipped task ids, and per-task errors.
+    """
+    retried: List[str] = []
+    skipped: List[str] = []
+    errors: List[dict] = []
+
+    failed_tasks = generation_service._filter_tasks(status='failed', task_type=type)
+
+    for task in failed_tasks[:limit]:
+        task_id = task.get('task_id')
+        if not task_id:
+            skipped.append(str(task_id))
+            continue
+
+        try:
+            result = await generation_service.retry_task(task_id)
+            retried.append(result["new_task_id"])
+        except (ValueError, RuntimeError) as e:
+            skipped.append(task_id)
+            errors.append({"task_id": task_id, "error": str(e)})
+        except Exception as e:
+            skipped.append(task_id)
+            errors.append({"task_id": task_id, "error": str(e)})
+
+    return BulkRetryResponse(retried=retried, skipped=skipped, errors=errors)
+
+
 @router.delete("/tasks/{task_id}")
 async def cancel_task(task_id: str):
     """Cancel pending task"""
@@ -299,6 +343,23 @@ async def get_queue_summary():
     and the age of the oldest pending task.
     """
     return generation_service.get_queue_summary()
+
+
+# =============================================================================
+# Queue Health Endpoint
+# =============================================================================
+
+@router.get("/queue/health")
+async def get_queue_health():
+    """
+    Get a derived queue-health object built from queue summary and metrics.
+
+    Returns status (ok|warning|critical), reasons, failed_count,
+    oldest_pending_age_seconds, and recent_failure_rate.
+    """
+    queue_summary = generation_service.get_queue_summary()
+    metrics_summary = generation_service.get_metrics_summary()
+    return derive_queue_health(queue_summary, metrics_summary)
 
 
 # =============================================================================
@@ -382,12 +443,6 @@ async def get_presets():
                 "name": "Balanced",
                 "num_frames": 96,
                 "num_inference_steps": 40,
-                "rife_multiplier": 2,
-            },
-            "fast": {
-                "name": "Fast",
-                "num_frames": 48,
-                "num_inference_steps": 25,
                 "rife_multiplier": 2,
             },
         },
