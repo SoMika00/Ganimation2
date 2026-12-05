@@ -356,107 +356,81 @@ class GenerationService:
             'type': task.get('type'),
             'status': task.get('status'),
             'params': task.get('params'),
+            'created_at': created_at,
+            'completed_at': completed_at,
+            'duration_seconds': self._duration_seconds(task),
             'result': task.get('result'),
             'error': task.get('error'),
-            'created_at': _serialize_datetime(created_at),
-            'completed_at': _serialize_datetime(completed_at),
-            'duration_seconds': self._duration_seconds(task),
         }
-
         return export
 
-    def get_metrics_summary(self) -> Dict[str, Any]:
+    # =========================================================================
+    # Task Cancellation
+    # =========================================================================
+
+    def cancel_task(self, task_id: str) -> bool:
         """
-        Compute generation task duration and throughput metrics.
+        Cancel a single task if it is still active (pending/processing).
 
-        Returns per-type (image/video) and overall counts plus duration
-        statistics over tasks that have parseable created_at/completed_at,
-        and throughput windows (last hour / last 24h). Never raises on
-        malformed entries.
+        Terminal tasks (completed/failed/cancelled) are skipped and return
+        False rather than raising. Returns True if the task was cancelled.
         """
-        def _empty_type() -> Dict[str, Any]:
-            return {
-                'completed_count': 0,
-                'failed_count': 0,
-                'cancelled_count': 0,
-                'avg_duration_seconds': 0.0,
-                'p50_duration_seconds': 0.0,
-                'max_duration_seconds': 0.0,
-            }
+        task = self.tasks.get(task_id)
+        if task is None:
+            return False
 
-        by_type = {
-            'image': _empty_type(),
-            'video': _empty_type(),
-        }
-        overall = _empty_type()
+        status = task.get('status')
+        if status not in ACTIVE_STATUSES:
+            # Terminal tasks are skipped, not errored
+            return False
 
-        # Duration buckets for percentile computation
-        durations: Dict[str, List[float]] = {
-            'image': [],
-            'video': [],
-        }
-        overall_durations: List[float] = []
+        task['status'] = 'cancelled'
+        task['completed_at'] = datetime.now(timezone.utc)
+        task['message'] = 'Cancelled by user'
+        self._persist()
+        return True
 
-        now = datetime.now(timezone.utc)
-        last_hour = 0
-        last_24h = 0
+    def cancel_all_tasks(self, statuses: Optional[set] = None) -> Dict[str, Any]:
+        """
+        Cancel all tasks whose status is in the requested set.
 
-        for task in self.tasks.values():
+        Defaults to cancelling active tasks (pending/processing). Terminal
+        tasks (completed/failed/cancelled) are returned in `skipped` rather
+        than errored, reusing the existing `cancel_task` semantics.
+
+        Persists once at the end and returns a summary dict:
+            {cancelled: [ids], skipped: [ids], errors: [{task_id, error}]}
+        """
+        if statuses is None:
+            statuses = set(ACTIVE_STATUSES)
+
+        cancelled: List[str] = []
+        skipped: List[str] = []
+        errors: List[Dict[str, str]] = []
+
+        for task_id, task in list(self.tasks.items()):
             if not isinstance(task, dict):
                 continue
 
-            task_type = task.get('type')
             status = task.get('status')
+            if status not in statuses:
+                skipped.append(str(task_id))
+                continue
 
-            if task_type not in by_type:
-                task_type = 'image'
-
-            if status == 'completed':
-                by_type[task_type]['completed_count'] += 1
-                overall['completed_count'] += 1
-            elif status == 'failed':
-                by_type[task_type]['failed_count'] += 1
-                overall['failed_count'] += 1
-            elif status == 'cancelled':
-                by_type[task_type]['cancelled_count'] += 1
-                overall['cancelled_count'] += 1
-
-            duration = self._duration_seconds(task)
-            if duration is not None:
-                durations[task_type].append(duration)
-                overall_durations.append(duration)
-
-            created_at = self._parse_datetime(task.get('created_at'))
-            if created_at is not None:
-                age = (now - created_at).total_seconds()
-                if 0 <= age <= 3600:
-                    last_hour += 1
-                if 0 <= age <= 86400:
-                    last_24h += 1
-
-        def _finalize(stats: Dict[str, Any], durs: List[float]) -> None:
-            if durs:
-                durs_sorted = sorted(durs)
-                stats['avg_duration_seconds'] = round(sum(durs) / len(durs), 3)
-                mid = len(durs_sorted) // 2
-                if len(durs_sorted) % 2 == 0:
-                    stats['p50_duration_seconds'] = round(
-                        (durs_sorted[mid - 1] + durs_sorted[mid]) / 2, 3
-                    )
+            try:
+                if self.cancel_task(task_id):
+                    cancelled.append(str(task_id))
                 else:
-                    stats['p50_duration_seconds'] = round(durs_sorted[mid], 3)
-                stats['max_duration_seconds'] = round(max(durs), 3)
+                    skipped.append(str(task_id))
+            except Exception as e:
+                errors.append({'task_id': str(task_id), 'error': str(e)})
 
-        _finalize(by_type['image'], durations['image'])
-        _finalize(by_type['video'], durations['video'])
-        _finalize(overall, overall_durations)
+        # Persist once at the end (cancel_task already persists per-task, but
+        # this guarantees a single consistent snapshot is written).
+        self._persist()
 
         return {
-            'by_type': by_type,
-            'overall': overall,
-            'throughput': {
-                'last_hour': last_hour,
-                'last_24h': last_24h,
-            },
-            'generated_at': now.isoformat(),
+            'cancelled': cancelled,
+            'skipped': skipped,
+            'errors': errors,
         }
